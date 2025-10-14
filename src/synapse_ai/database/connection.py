@@ -1,5 +1,5 @@
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession
-from sqlalchemy.orm import sessionmaker, declarative_base  # 从 sqlalchemy.orm 导入
+from sqlalchemy.orm import sessionmaker, declarative_base
 
 from ..config.settings import get_settings
 

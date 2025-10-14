@@ -33,6 +33,15 @@ class Settings(BaseSettings):
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
     ALLOWED_ORIGINS: list[str] = ["*"]
 
+    # AI 模型服务配置
+    AI_API_BASE_URL: str = "https://ai.fly4.xyz/api/v1"
+    AI_API_KEY: str = "OPEN-TEST-0606"
+    AI_MODEL_NAME: str = "deepseek-v3"
+    AI_MODEL_TEMPERATURE: float = 0.3  # <-- 新增：模型温度
+
+    # 后台任务配置
+    PROCESSOR_INTERVAL_SECONDS: int = 10  # <-- 新增：问题处理器轮询间隔
+
     class Config:
         env_file = ".env"
         case_sensitive = True
