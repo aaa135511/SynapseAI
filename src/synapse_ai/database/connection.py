@@ -7,7 +7,7 @@ settings = get_settings()
 
 engine = create_async_engine(
     settings.DATABASE_URL,
-    echo=settings.DEBUG,
+    echo=settings.SQLALCHEMY_ECHO,
 )
 
 AsyncSessionLocal = sessionmaker(

@@ -17,6 +17,8 @@ class Settings(BaseSettings):
     DB_PASSWORD: str
     DB_NAME: str
 
+    SQLALCHEMY_ECHO: bool = False  # 默认关闭SQLAlchemy日志
+
     @computed_field
     @property
     def DATABASE_URL(self) -> str:
@@ -38,6 +40,8 @@ class Settings(BaseSettings):
     AI_API_KEY: str = "OPEN-TEST-0606"
     AI_MODEL_NAME: str = "deepseek-v3"
     AI_MODEL_TEMPERATURE: float = 0.3  # <-- 新增：模型温度
+
+    AI_REQUEST_TIMEOUT_SECONDS: int = 30
 
     # 后台任务配置
     PROCESSOR_INTERVAL_SECONDS: int = 10  # <-- 新增：问题处理器轮询间隔

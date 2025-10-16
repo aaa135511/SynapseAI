@@ -35,7 +35,9 @@ SynapseAI/
 │       ├── main.py
 │       ├── models
 │       │   ├── __init__.py
-│       │   └── flight_issue.py
+│       │   ├── flight_aggregation.py
+│       │   ├── flight_issue.py
+│       │   └── flight_punctuality.py
 │       ├── scheduler
 │       │   ├── __init__.py
 │       │   └── jobs.py
@@ -235,8 +237,6 @@ aiomysql==0.2.0
     # via -r requirements.in
 aiosignal==1.4.0
     # via aiohttp
-alembic==1.16.5
-    # via -r requirements.in
 annotated-types==0.7.0
     # via pydantic
 anyio==4.11.0
@@ -304,10 +304,6 @@ isort==6.1.0
     # via -r requirements-dev.in
 jiter==0.11.0
     # via openai
-mako==1.3.10
-    # via alembic
-markupsafe==3.0.3
-    # via mako
 mccabe==0.7.0
     # via flake8
 multidict==6.7.0
@@ -399,9 +395,7 @@ sniffio==1.3.1
     #   anyio
     #   openai
 sqlalchemy==2.0.43
-    # via
-    #   -r requirements.in
-    #   alembic
+    # via -r requirements.in
 starlette==0.48.0
     # via fastapi
 tqdm==4.67.1
@@ -409,7 +403,6 @@ tqdm==4.67.1
 typing-extensions==4.15.0
     # via
     #   aiosignal
-    #   alembic
     #   anyio
     #   fastapi
     #   mypy
@@ -445,7 +438,7 @@ yarl==1.22.0
 
 ```
 fastapi>=0.68.0
-uvicorn[standard]>=0.15.0  # 使用 standard 安装以包含 websockets 支持
+uvicorn[standard]>=0.15.0
 sqlalchemy>=1.4.23
 python-dotenv>=0.19.0
 pydantic>=1.8.2
@@ -454,7 +447,6 @@ python-jose[cryptography]>=3.3.0
 passlib[bcrypt]>=1.7.4
 python-multipart>=0.0.5
 aiohttp>=3.8.1
-alembic>=1.7.5
 aiomysql>=0.2.0
 PyMySQL>=1.1.0
 openai>=1.0.0
@@ -480,8 +472,6 @@ aiomysql==0.2.0
     # via -r requirements.in
 aiosignal==1.4.0
     # via aiohttp
-alembic==1.16.5
-    # via -r requirements.in
 annotated-types==0.7.0
     # via pydantic
 anyio==4.11.0
@@ -535,10 +525,6 @@ idna==3.10
     #   yarl
 jiter==0.11.0
     # via openai
-mako==1.3.10
-    # via alembic
-markupsafe==3.0.3
-    # via mako
 multidict==6.7.0
     # via
     #   aiohttp
@@ -591,9 +577,7 @@ sniffio==1.3.1
     #   anyio
     #   openai
 sqlalchemy==2.0.43
-    # via
-    #   -r requirements.in
-    #   alembic
+    # via -r requirements.in
 starlette==0.48.0
     # via fastapi
 tqdm==4.67.1
@@ -601,7 +585,6 @@ tqdm==4.67.1
 typing-extensions==4.15.0
     # via
     #   aiosignal
-    #   alembic
     #   anyio
     #   fastapi
     #   openai
@@ -812,6 +795,8 @@ class Settings(BaseSettings):
     DB_PASSWORD: str
     DB_NAME: str
 
+    SQLALCHEMY_ECHO: bool = False  # 默认关闭SQLAlchemy日志
+
     @computed_field
     @property
     def DATABASE_URL(self) -> str:
@@ -828,10 +813,16 @@ class Settings(BaseSettings):
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
     ALLOWED_ORIGINS: list[str] = ["*"]
 
-    # AI 模型服务配置 (新增)
+    # AI 模型服务配置
     AI_API_BASE_URL: str = "https://ai.fly4.xyz/api/v1"
     AI_API_KEY: str = "OPEN-TEST-0606"
     AI_MODEL_NAME: str = "deepseek-v3"
+    AI_MODEL_TEMPERATURE: float = 0.3  # <-- 新增：模型温度
+
+    I_REQUEST_TIMEOUT_SECONDS: int = 30
+
+    # 后台任务配置
+    PROCESSOR_INTERVAL_SECONDS: int = 10  # <-- 新增：问题处理器轮询间隔
 
     class Config:
         env_file = ".env"
@@ -868,50 +859,60 @@ def get_settings() -> Settings:
 ```python
 # src/synapse_ai/core/services/issue_processor_service.py
 import asyncio
+import logging
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
-from ..models.flight_issue import FlightIssue
+from ...models.flight_issue import FlightIssue
 from .llm_service import get_summary_from_llm
-from ..api.routes.websocket import connection_manager  # 导入 WebSocket 管理器
+from ...api.routes.websocket import connection_manager
+from ...config.settings import get_settings
+
+logger = logging.getLogger(__name__)
+settings = get_settings()
 
 
 async def process_new_issues(db: AsyncSession):
     """
     处理新的航班问题：获取、总结、更新和推送。
     """
-    print("Checking for new flight issues to process...")
+    logger.info("Checking for new flight issues to process...")
 
-    # 1. 从数据库获取状态为 'new' 的问题
     result = await db.execute(
         select(FlightIssue).where(FlightIssue.status == 'new')
     )
     new_issues = result.scalars().all()
 
     if not new_issues:
-        print("No new issues found.")
+        logger.info("No new issues found.")
         return
 
+    logger.info(f"Found {len(new_issues)} new issues to process. Processing them serially...")
+
+    # --- **关键修改点** ---
+    # 使用一个常规的 for 循环，并对每个 issue 使用 await。
+    # 这将确保它们一个接一个地串行执行，而不是并发执行。
     for issue in new_issues:
         try:
-            # 2. 更新状态为 'summarizing'，防止重复处理
+            # 1. 锁定当前任务
             issue.status = 'summarizing'
             db.add(issue)
             await db.commit()
 
-            # 3. 调用 AI 服务生成摘要
+            logger.info(f"Processing issue {issue.id} for flight {issue.callsign}...")
+
+            # 2. 调用 AI 服务 (等待它完成后再进行下一步)
             summary = await get_summary_from_llm(issue.reason, issue.callsign)
 
-            # 4. 更新数据库记录
+            # 3. 更新数据库记录
             issue.summary = summary
-            issue.status = 'summarized'  # 标记为已总结
+            issue.status = 'summarized'
             db.add(issue)
             await db.commit()
             await db.refresh(issue)
 
-            print(f"Successfully processed issue {issue.id} for flight {issue.callsign}.")
+            logger.info(f"Successfully processed and summarized issue {issue.id}.")
 
-            # 5. 通过 WebSocket 推送给前端
-            # 准备要发送的数据
+            # 4. 通过 WebSocket 推送给前端
             push_data = {
                 "id": issue.id,
                 "callsign": issue.callsign,
@@ -922,23 +923,28 @@ async def process_new_issues(db: AsyncSession):
             await connection_manager.broadcast(push_data)
 
         except Exception as e:
-            # 如果处理失败，将状态标记为 'failed'
-            print(f"Failed to process issue {issue.id}. Error: {e}")
+            logger.error(f"Failed to process issue {issue.id}. Error: {e}", exc_info=True)
             issue.status = 'failed'
             db.add(issue)
             await db.commit()
+            # 即使失败，也继续处理下一个 issue
+            continue
 
 
 async def run_issue_processor_periodically():
     """
     一个独立的、周期性运行的处理任务。
-    这个任务将由 FastAPI 的 startup 事件触发，在一个后台任务中运行。
     """
-    from ..database.connection import AsyncSessionLocal
+    from ...database.connection import AsyncSessionLocal
+    logger.info("Issue processor background task started.")
     while True:
-        async with AsyncSessionLocal() as session:
-            await process_new_issues(session)
-        await asyncio.sleep(10)  # 每 10 秒检查一次新问题
+        try:
+            async with AsyncSessionLocal() as session:
+                await process_new_issues(session)
+        except Exception as e:
+            logger.error(f"An unexpected error occurred in the issue processor loop: {e}", exc_info=True)
+
+        await asyncio.sleep(settings.PROCESSOR_INTERVAL_SECONDS)
 ```
 
 ---
@@ -947,28 +953,31 @@ async def run_issue_processor_periodically():
 
 ```python
 # src/synapse_ai/core/services/llm_service.py
-
+import logging
+import httpx
 from openai import AsyncOpenAI
-from ..config.settings import get_settings
+from ...config.settings import get_settings
 
 settings = get_settings()
+logger = logging.getLogger(__name__)
 
-# 初始化异步 OpenAI 客户端
-# 这个客户端可以复用，以提高性能
+# 恢复之前的 httpx 客户端设置，因为它不是问题所在
+transport = httpx.AsyncHTTPTransport(retries=2)
+http_client = httpx.AsyncClient(
+    transport=transport,
+    timeout=settings.AI_REQUEST_TIMEOUT_SECONDS
+)
+
 client = AsyncOpenAI(
     api_key=settings.AI_API_KEY,
     base_url=settings.AI_API_BASE_URL,
+    http_client=http_client,
 )
 
 async def get_summary_from_llm(issue_reason: str, callsign: str) -> str:
     """
     使用 AI 大模型为航班问题生成摘要。
-
-    :param issue_reason: 原始的航班问题描述。
-    :param callsign: 航班号。
-    :return: AI 生成的摘要。
     """
-    # 构建 prompt
     prompt = f"""
     你是一个航空业专家，请根据以下航班异常信息，为运营人员生成一段简洁、专业的中文摘要。
     摘要应清晰地指出问题核心，并保持客观。
@@ -979,23 +988,23 @@ async def get_summary_from_llm(issue_reason: str, callsign: str) -> str:
     摘要:
     """
 
+    # --- **关键修改点** ---
+    # 在调用 API 之前，完整地打印出将要发送的 prompt
+    logger.info(f"Sending prompt to LLM for flight {callsign}:\n--- PROMPT START ---\n{prompt}\n--- PROMPT END ---")
+
     try:
-        # 调用大模型 API
-        chat_completion = await client.chat.completions.create(
+        chat_completion = await client.chat.com_pletions.create(
             messages=[
-                {
-                    "role": "user",
-                    "content": prompt,
-                }
+                {"role": "user", "content": prompt}
             ],
             model=settings.AI_MODEL_NAME,
-            stream=False,  # 我们需要完整的总结，而不是流式输出
-            temperature=0.3, # 设置较低的温度以获得更稳定、客观的输出
+            stream=False,
+            temperature=settings.AI_MODEL_TEMPERATURE,
         )
         summary = chat_completion.choices[0].message.content.strip()
         return summary
     except Exception as e:
-        print(f"Error calling LLM API: {e}")
+        logger.error(f"Error calling LLM API for flight {callsign}: {e}", exc_info=True)
         return f"为航班 {callsign} 生成摘要时出错。"
 ```
 
@@ -1013,7 +1022,7 @@ settings = get_settings()
 
 engine = create_async_engine(
     settings.DATABASE_URL,
-    echo=settings.DEBUG,
+    echo=settings.SQLALCHEMY_ECHO,
 )
 
 AsyncSessionLocal = sessionmaker(
@@ -1038,39 +1047,36 @@ async def get_db():
 
 ```python
 # src/synapse_ai/database/init_db.py
-import json
 import datetime
-from sqlalchemy import text
+import logging
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 
 from .connection import engine, Base
-from ..models.flight_issue import FlightIssue # 确保模型被导入，以便 Base.metadata 知道它
+from ..models.flight_issue import FlightIssue
+
+logger = logging.getLogger(__name__)
 
 async def init_db() -> None:
     """
     在应用启动时初始化数据库。
     - 安全地创建所有定义的表（如果它们不存在）。
-    - 检查 flight_issues 表是否为空，如果为空则填充模拟数据。
     """
-    # 使用 run_sync 安全地执行同步的 DDL (数据定义语言)
     async with engine.begin() as conn:
-        print("Checking and creating tables if they do not exist...")
+        logger.info("Checking and creating tables if they do not exist...")
         await conn.run_sync(Base.metadata.create_all)
-        print("Tables checked/created successfully.")
+        logger.info("Tables checked/created successfully.")
 
 async def populate_mock_data(session: AsyncSession) -> None:
     """
     如果 flight_issues 表为空，则填充模拟数据。
     """
-    # 1. 检查表中是否已有数据
     result = await session.execute(select(FlightIssue).limit(1))
     if result.scalars().first() is not None:
-        print("Mock data already exists in 'flight_issues' table. Skipping population.")
+        logger.info("Mock data already exists in 'flight_issues' table. Skipping population.")
         return
 
-    # 2. 如果没有数据，则插入模拟数据
-    print("Populating 'flight_issues' table with mock data...")
+    logger.info("Populating 'flight_issues' table with mock data...")
     mock_issues = [
         FlightIssue(
             callsign="CES123",
@@ -1097,7 +1103,7 @@ async def populate_mock_data(session: AsyncSession) -> None:
     ]
     session.add_all(mock_issues)
     await session.commit()
-    print("Mock data populated successfully.")
+    logger.info("Mock data populated successfully.")
 ```
 
 ---
@@ -1107,15 +1113,20 @@ async def populate_mock_data(session: AsyncSession) -> None:
 ```python
 # src/synapse_ai/main.py
 import asyncio
+import logging
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+
+# 配置日志
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+logger = logging.getLogger(__name__)
 
 # 导入所有模块
 from .api.routes import system, websocket, flight_issues
 from .scheduler import setup_scheduler
 from .core.services.issue_processor_service import run_issue_processor_periodically
-from .database.init_db import init_db, populate_mock_data  # <-- 导入新的初始化函数
-from .database.connection import AsyncSessionLocal  # <-- 导入数据库会话
+from .database.init_db import init_db, populate_mock_data
+from .database.connection import AsyncSessionLocal
 
 # 创建 FastAPI 应用实例
 app = FastAPI(
@@ -1138,6 +1149,7 @@ app.add_middleware(
 @app.on_event("startup")
 async def startup_event():
     """应用启动时执行"""
+    logger.info("Application startup sequence initiated...")
     # 1. 自动创建数据表（如果不存在）
     await init_db()
 
@@ -1150,7 +1162,7 @@ async def startup_event():
 
     # 4. 启动后台任务，用于处理和推送航班问题
     asyncio.create_task(run_issue_processor_periodically())
-    print("Application startup complete. Background processor is running.")
+    logger.info("Application startup complete. Background processor is running.")
 
 
 @app.on_event("shutdown")
@@ -1159,7 +1171,7 @@ def shutdown_event():
     from .scheduler import scheduler
     if scheduler.running:
         scheduler.shutdown()
-        print("Scheduler shut down.")
+        logger.info("Scheduler shut down.")
 
 
 # -- 路由注册 --
@@ -1173,7 +1185,6 @@ app.include_router(
 
 if __name__ == "__main__":
     import uvicorn
-
     uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=True)
 ```
 
@@ -1184,6 +1195,51 @@ if __name__ == "__main__":
 ```python
 # src/synapse_ai/models/__init__.py
 from .flight_issue import FlightIssue
+from .flight_aggregation import FlightAggregation
+from .flight_punctuality import FlightPunctuality
+```
+
+---
+
+### `src/synapse_ai/models/flight_aggregation.py`
+
+```python
+# src/synapse_ai/models/flight_aggregation.py
+
+from sqlalchemy import Column, String, BigInteger, DateTime, Integer
+from ..database.connection import Base
+
+
+class FlightAggregation(Base):
+    """
+    数据源表 dsp_flight_aggregation 的 SQLAlchemy 模型。
+    只映射了问题监测逻辑中需要的字段。
+    """
+    __tablename__ = 'dsp_flight_aggregation'
+    __table_args__ = {'extend_existing': True}
+
+    id = Column(BigInteger, primary_key=True)
+    flightKey = Column(String(100), nullable=False)
+    callSign = Column(String(40))
+    sobt = Column(String(20))
+    sibt = Column(String(20))
+    depAp = Column(String(8))
+    arrAp = Column(String(8))
+
+    # FPLA 相关字段
+    fplaPScheduleStatus = Column(String(10))
+    fplaPCNLReason = Column(String(20))
+
+    # FODC 相关字段
+    fodcATOT = Column(String(20))
+    fodcActualALNAP = Column(String(8))
+
+    # 时间戳
+    updateTime = Column(DateTime)
+
+    # 新增字段以支持更精确的业务逻辑
+    isSameDayOrigin = Column(Integer)  # 是否当日始发航班
+    depTaxiDuration = Column(Integer)  # 标准滑出时间（分钟）
 ```
 
 ---
@@ -1229,12 +1285,50 @@ class FlightIssue(Base):
 
 ---
 
+### `src/synapse_ai/models/flight_punctuality.py`
+
+```python
+# src/synapse_ai/models/flight_punctuality.py
+
+from sqlalchemy import Column, String, BigInteger, DateTime, Integer
+from ..database.connection import Base
+
+
+class FlightPunctuality(Base):
+    """
+    航班准点率结果表 dsp_flight_punctuality 的 SQLAlchemy 模型。
+    """
+    __tablename__ = 'dsp_flight_punctuality'
+    __table_args__ = {'extend_existing': True}
+
+    id = Column(BigInteger, primary_key=True)
+    flightKey = Column(String(100), nullable=False)
+    callSign = Column(String(40))
+    sobt = Column(String(20))
+    sibt = Column(String(20))
+    depAp = Column(String(8))
+    arrAp = Column(String(8))
+
+    # 核心状态字段
+    isCancelled = Column(Integer)
+    isDelayed = Column(Integer)
+    isDepartureNormal = Column(Integer)
+    isClearanceNormal = Column(Integer)
+    arrivalStatus = Column(Integer)
+
+    # 时间戳
+    updateTime = Column(DateTime)
+```
+
+---
+
 ### `src/synapse_ai/scheduler/__init__.py`
 
 ```python
 # src/synapse_ai/scheduler/__init__.py
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from .jobs import fetch_flight_issues_job
+from datetime import datetime
 
 # 创建一个全局的调度器实例
 scheduler = AsyncIOScheduler()
@@ -1244,9 +1338,15 @@ def setup_scheduler():
     """
     配置并启动定时任务。
     """
-    # 添加定时任务，这里设置为每 1 分钟执行一次作为示例
-    # cron 表达式可以根据需求调整，例如 "*/5" 表示每5分钟
-    scheduler.add_job(fetch_flight_issues_job, 'interval', minutes=1, id="fetch_issues_job")
+    # --- **修改点** ---
+    # 并通过 next_run_time=datetime.now() 参数确保服务启动时立即执行一次。
+    scheduler.add_job(
+        fetch_flight_issues_job,
+        'interval',
+        minutes=5,
+        id="fetch_issues_job",
+        next_run_time=datetime.now()
+    )
 
     # 启动调度器
     if not scheduler.running:
@@ -1261,25 +1361,141 @@ def setup_scheduler():
 ```python
 # src/synapse_ai/scheduler/jobs.py
 import asyncio
+import json
+import logging
+from datetime import datetime, timedelta
+from sqlalchemy import select, or_, tuple_
+from sqlalchemy.ext.asyncio import AsyncSession
+from typing import Optional
+
+from ..database.connection import AsyncSessionLocal
+from ..models import FlightIssue, FlightPunctuality
+
+logger = logging.getLogger(__name__)
+
+
+def robust_strptime(date_string: Optional[str]) -> Optional[datetime]:
+    if not date_string: return None
+    formats = ['%Y%m%d%H%M', '%Y-%m-%d %H:%M', '%Y-%m-%d %H:%M:%S', '%Y%m%d%H%M%S']
+    for fmt in formats:
+        try:
+            return datetime.strptime(date_string, fmt)
+        except ValueError:
+            continue
+    logger.warning(f"Could not parse date string '{date_string}' with any known format.")
+    return None
 
 
 async def fetch_flight_issues_job():
     """
-    这是一个定时任务的占位符。
-    未来，这里将实现从其他数据源获取航班问题，
-    并将其存入 flight_issues 表的逻辑。
+    定时任务，从 dsp_flight_punctuality 表中提取不正常航班，
+    并存入 flight_issues 表。
     """
-    print("Executing scheduled job: fetch_flight_issues_job...")
+    logger.info("Executing scheduled job: fetch_flight_issues_job from punctuality table...")
 
-    # TODO: 在这里实现具体的业务逻辑
-    # 1. 连接到源数据库
-    # 2. 查询新的航班问题
-    # 3. 将问题数据写入到本应用的 flight_issues 表中
+    async with AsyncSessionLocal() as session:
+        try:
+            now = datetime.now()
+            five_minutes_ago = now - timedelta(minutes=5)
 
-    # 暂时用 sleep 模拟工作
-    await asyncio.sleep(1)
+            conditions = or_(
+                FlightPunctuality.isCancelled == 1,
+                FlightPunctuality.isDelayed == 1,
+                FlightPunctuality.isDepartureNormal == 0,
+                FlightPunctuality.isClearanceNormal == 0,
+                FlightPunctuality.arrivalStatus == 0
+            )
 
-    print("Scheduled job finished.")
+            # 1. 第一次查询：获取所有潜在的问题航班
+            stmt = select(FlightPunctuality).where(
+                FlightPunctuality.updateTime.between(five_minutes_ago, now),
+                conditions
+            )
+            result = await session.execute(stmt)
+            problem_flights = result.scalars().all()
+
+            if not problem_flights:
+                logger.info("No abnormal flights found in the last 5 minutes.")
+                return
+
+            logger.info(f"Found {len(problem_flights)} potential abnormal flights. Checking for duplicates...")
+
+            # --- **性能优化点** ---
+            # 2. 提取所有潜在问题的唯一标识符 (flightKey, updateTime)
+            potential_issue_identifiers = {
+                (flight.flightKey, flight.updateTime.isoformat()) for flight in problem_flights
+            }
+
+            # 3. 第二次查询：一次性查出这些标识符中有哪些已经存在于 flight_issues 表中
+            # 使用 tuple_().in_() 进行高效的批量查询
+            existing_check_stmt = select(
+                FlightIssue.raw_data['flightKey'].as_string(),
+                FlightIssue.raw_data['sourceUpdateTime'].as_string()
+            ).where(
+                tuple_(
+                    FlightIssue.raw_data['flightKey'].as_string(),
+                    FlightIssue.raw_data['sourceUpdateTime'].as_string()
+                ).in_(potential_issue_identifiers)
+            )
+
+            existing_result = await session.execute(existing_check_stmt)
+            existing_identifiers = set(existing_result.all())
+
+            # 4. 在内存中计算出真正需要新增的航班
+            new_flights_to_process = [
+                flight for flight in problem_flights
+                if (flight.flightKey, flight.updateTime.isoformat()) not in existing_identifiers
+            ]
+
+            if not new_flights_to_process:
+                logger.info("All found issues were already processed. Nothing to add.")
+                return
+
+            logger.info(f"Found {len(new_flights_to_process)} genuinely new issues to add.")
+
+            # 5. 仅为新航班生成插入对象
+            new_issues_to_add = []
+            for flight in new_flights_to_process:
+                reasons = []
+                if flight.isCancelled == 1: reasons.append("航班已取消")
+                if flight.isDelayed == 1: reasons.append("航班延误")
+                if flight.isDepartureNormal == 0: reasons.append("起飞不正常")
+                if flight.isClearanceNormal == 0: reasons.append("放行不正常")
+                if flight.arrivalStatus == 0: reasons.append("到港不正常")
+                reason_str = "；".join(reasons) if reasons else "检测到航班状态异常"
+
+                new_issue = FlightIssue(
+                    callsign=flight.callSign,
+                    sobt=robust_strptime(flight.sobt),
+                    sibt=robust_strptime(flight.sibt),
+                    depap=flight.depAp,
+                    arrap=flight.arrAp,
+                    reason=reason_str,
+                    raw_data={
+                        "flightKey": flight.flightKey,
+                        "source_id": flight.id,
+                        "sourceUpdateTime": flight.updateTime.isoformat() if flight.updateTime else None,
+                        "details": {
+                            "isCancelled": flight.isCancelled,
+                            "isDelayed": flight.isDelayed,
+                            "isDepartureNormal": flight.isDepartureNormal,
+                            "isClearanceNormal": flight.isClearanceNormal,
+                            "arrivalStatus": flight.arrivalStatus
+                        }
+                    }
+                )
+                new_issues_to_add.append(new_issue)
+
+            if new_issues_to_add:
+                session.add_all(new_issues_to_add)
+                await session.commit()
+                logger.info(f"Successfully added {len(new_issues_to_add)} new flight issues to the database.")
+
+        except Exception as e:
+            logger.error(f"An error occurred in fetch_flight_issues_job: {e}", exc_info=True)
+            await session.rollback()
+
+    logger.info("Scheduled job fetch_flight_issues_job finished.")
 ```
 
 ---
@@ -1307,7 +1523,7 @@ class FlightIssueUpdateResponse(BaseModel):
     status: str
 
     class Config:
-        orm_mode = True # 在新版 Pydantic 中应为 from_attributes=True
+        from_attributes = True # <-- 修改这里，将 orm_mode 改为 from_attributes
 ```
 
 ---
