@@ -11,7 +11,7 @@ def setup_scheduler():
     """
     配置并启动定时任务。
     """
-    # --- **修改点** ---
+    # --- **5分钟执行一次** ---
     # 并通过 next_run_time=datetime.now() 参数确保服务启动时立即执行一次。
     scheduler.add_job(
         fetch_flight_issues_job,

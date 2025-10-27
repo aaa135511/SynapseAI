@@ -819,7 +819,7 @@ class Settings(BaseSettings):
     AI_MODEL_NAME: str = "deepseek-v3"
     AI_MODEL_TEMPERATURE: float = 0.3  # <-- 新增：模型温度
 
-    I_REQUEST_TIMEOUT_SECONDS: int = 30
+    AI_REQUEST_TIMEOUT_SECONDS: int = 30
 
     # 后台任务配置
     PROCESSOR_INTERVAL_SECONDS: int = 10  # <-- 新增：问题处理器轮询间隔
@@ -866,85 +866,88 @@ from ...models.flight_issue import FlightIssue
 from .llm_service import get_summary_from_llm
 from ...api.routes.websocket import connection_manager
 from ...config.settings import get_settings
+from ...database.connection import AsyncSessionLocal
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
 
 
-async def process_new_issues(db: AsyncSession):
+# --- 任务一：AI 总结器 ---
+async def summarize_new_issues_periodically():
     """
-    处理新的航班问题：获取、总结、更新和推送。
+    后台任务：只负责查找 status='new' 的问题，调用 AI，并更新状态为 'summarized'。
     """
-    logger.info("Checking for new flight issues to process...")
-
-    result = await db.execute(
-        select(FlightIssue).where(FlightIssue.status == 'new')
-    )
-    new_issues = result.scalars().all()
-
-    if not new_issues:
-        logger.info("No new issues found.")
-        return
-
-    logger.info(f"Found {len(new_issues)} new issues to process. Processing them serially...")
-
-    # --- **关键修改点** ---
-    # 使用一个常规的 for 循环，并对每个 issue 使用 await。
-    # 这将确保它们一个接一个地串行执行，而不是并发执行。
-    for issue in new_issues:
-        try:
-            # 1. 锁定当前任务
-            issue.status = 'summarizing'
-            db.add(issue)
-            await db.commit()
-
-            logger.info(f"Processing issue {issue.id} for flight {issue.callsign}...")
-
-            # 2. 调用 AI 服务 (等待它完成后再进行下一步)
-            summary = await get_summary_from_llm(issue.reason, issue.callsign)
-
-            # 3. 更新数据库记录
-            issue.summary = summary
-            issue.status = 'summarized'
-            db.add(issue)
-            await db.commit()
-            await db.refresh(issue)
-
-            logger.info(f"Successfully processed and summarized issue {issue.id}.")
-
-            # 4. 通过 WebSocket 推送给前端
-            push_data = {
-                "id": issue.id,
-                "callsign": issue.callsign,
-                "summary": issue.summary,
-                "reason": issue.reason,
-                "sobt": issue.sobt.isoformat() if issue.sobt else None,
-            }
-            await connection_manager.broadcast(push_data)
-
-        except Exception as e:
-            logger.error(f"Failed to process issue {issue.id}. Error: {e}", exc_info=True)
-            issue.status = 'failed'
-            db.add(issue)
-            await db.commit()
-            # 即使失败，也继续处理下一个 issue
-            continue
-
-
-async def run_issue_processor_periodically():
-    """
-    一个独立的、周期性运行的处理任务。
-    """
-    from ...database.connection import AsyncSessionLocal
-    logger.info("Issue processor background task started.")
+    logger.info("AI Summarizer background task started.")
     while True:
         try:
-            async with AsyncSessionLocal() as session:
-                await process_new_issues(session)
-        except Exception as e:
-            logger.error(f"An unexpected error occurred in the issue processor loop: {e}", exc_info=True)
+            async with AsyncSessionLocal() as db:
+                stmt = select(FlightIssue).where(FlightIssue.status == 'new').limit(10)  # 一次最多处理10个，防止长时间阻塞
+                result = await db.execute(stmt)
+                new_issues = result.scalars().all()
 
-        await asyncio.sleep(settings.PROCESSOR_INTERVAL_SECONDS)
+                if new_issues:
+                    logger.info(f"[SUMMARIZER] Found {len(new_issues)} new issues to summarize.")
+                    for issue in new_issues:
+                        try:
+                            issue.status = 'summarizing'
+                            db.add(issue)
+                            await db.commit()
+
+                            summary = await get_summary_from_llm(issue.reason, issue.callsign)
+
+                            issue.summary = summary
+                            issue.status = 'summarized'
+                            db.add(issue)
+                            await db.commit()
+                            logger.info(f"[SUMMARIZER] Successfully summarized issue {issue.id}.")
+                        except Exception as e:
+                            logger.error(f"[SUMMARIZER] Failed to process new issue {issue.id}. Error: {e}",
+                                         exc_info=True)
+                            issue.status = 'failed'
+                            db.add(issue)
+                            await db.commit()
+                            continue
+        except Exception as e:
+            logger.error(f"[SUMMARIZER] An unexpected error occurred in the loop: {e}", exc_info=True)
+
+        await asyncio.sleep(settings.PROCESSOR_INTERVAL_SECONDS)  # 每10秒检查一次新任务
+
+
+# --- 任务二：重推送器 ---
+async def rebroadcast_issues_periodically():
+    """
+    后台任务：只负责查找已总结但未展示的问题，并进行广播。
+    """
+    logger.info("Re-broadcaster background task started.")
+    while True:
+        try:
+            async with AsyncSessionLocal() as db:
+                stmt = select(FlightIssue).where(
+                    FlightIssue.status == 'summarized',
+                    FlightIssue.is_displayed == False
+                )
+                result = await db.execute(stmt)
+                issues_to_repush = result.scalars().all()
+
+                if issues_to_repush:
+                    logger.info(f"[REBROADCASTER] Found {len(issues_to_repush)} issues to re-broadcast.")
+                    for issue in issues_to_repush:
+                        # 广播前无需再次检查，因为这个任务循环很快，且前端确认是幂等的
+                        push_data = {
+                            "id": issue.id,
+                            "callsign": issue.callsign,
+                            "summary": issue.summary,
+                            "reason": issue.reason,
+                            "sobt": issue.sobt.isoformat() if issue.sobt else None,
+                        }
+                        await connection_manager.broadcast(push_data)
+                    logger.info(f"[REBROADCASTER] Finished re-broadcasting {len(issues_to_repush)} issues.")
+
+        except Exception as e:
+            logger.error(f"[REBROADCASTER] An unexpected error occurred in the loop: {e}", exc_info=True)
+
+        # 这个任务可以运行得更频繁一些，以确保新连接的前端能快速收到消息
+        await asyncio.sleep(5)  # 每5秒检查一次
 ```
 
 ---
@@ -990,10 +993,10 @@ async def get_summary_from_llm(issue_reason: str, callsign: str) -> str:
 
     # --- **关键修改点** ---
     # 在调用 API 之前，完整地打印出将要发送的 prompt
-    logger.info(f"Sending prompt to LLM for flight {callsign}:\n--- PROMPT START ---\n{prompt}\n--- PROMPT END ---")
+    logger.debug(f"Sending prompt to LLM for flight {callsign}:\n--- PROMPT START ---\n{prompt}\n--- PROMPT END ---")
 
     try:
-        chat_completion = await client.chat.com_pletions.create(
+        chat_completion = await client.chat.completions.create(
             messages=[
                 {"role": "user", "content": prompt}
             ],
@@ -1117,25 +1120,25 @@ import logging
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-# 配置日志
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
 
-# 导入所有模块
 from .api.routes import system, websocket, flight_issues
 from .scheduler import setup_scheduler
-from .core.services.issue_processor_service import run_issue_processor_periodically
+# --- 修改点：导入两个新的任务函数 ---
+from .core.services.issue_processor_service import (
+    summarize_new_issues_periodically,
+    rebroadcast_issues_periodically
+)
 from .database.init_db import init_db, populate_mock_data
 from .database.connection import AsyncSessionLocal
 
-# 创建 FastAPI 应用实例
 app = FastAPI(
     title="SynapseAI",
     description="AI-powered API service platform for flight issue monitoring",
     version="0.2.0"
 )
 
-# -- 中间件配置 --
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -1145,24 +1148,19 @@ app.add_middleware(
 )
 
 
-# -- 生命周期事件 --
 @app.on_event("startup")
 async def startup_event():
-    """应用启动时执行"""
     logger.info("Application startup sequence initiated...")
-    # 1. 自动创建数据表（如果不存在）
     await init_db()
-
-    # 2. 自动填充模拟数据（如果表为空）
     async with AsyncSessionLocal() as session:
         await populate_mock_data(session)
-
-    # 3. 启动定时任务调度器
     setup_scheduler()
 
-    # 4. 启动后台任务，用于处理和推送航班问题
-    asyncio.create_task(run_issue_processor_periodically())
-    logger.info("Application startup complete. Background processor is running.")
+    # --- 修改点：创建并启动两个独立的后台任务 ---
+    asyncio.create_task(summarize_new_issues_periodically())
+    asyncio.create_task(rebroadcast_issues_periodically())
+
+    logger.info("Application startup complete. All background tasks are running.")
 
 
 @app.on_event("shutdown")
@@ -1252,14 +1250,16 @@ import datetime
 from sqlalchemy import (
     Column, Integer, String, DateTime, Text, JSON, Boolean, func
 )
+# 只需要从 connection 导入 Base 即可
 from ..database.connection import Base
-
 
 class FlightIssue(Base):
     """
     航班异常问题表模型
     """
     __tablename__ = "flight_issues"
+    # 增加 extend_existing=True 是一个好习惯，防止在不同地方重复加载模型时报错
+    __table_args__ = {'extend_existing': True}
 
     id = Column(Integer, primary_key=True, index=True, autoincrement=True)
     callsign = Column(String(50), nullable=False, comment="航班号")

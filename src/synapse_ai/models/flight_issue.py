@@ -3,14 +3,16 @@ import datetime
 from sqlalchemy import (
     Column, Integer, String, DateTime, Text, JSON, Boolean, func
 )
+# 只需要从 connection 导入 Base 即可
 from ..database.connection import Base
-
 
 class FlightIssue(Base):
     """
     航班异常问题表模型
     """
     __tablename__ = "flight_issues"
+    # 增加 extend_existing=True 是一个好习惯，防止在不同地方重复加载模型时报错
+    __table_args__ = {'extend_existing': True}
 
     id = Column(Integer, primary_key=True, index=True, autoincrement=True)
     callsign = Column(String(50), nullable=False, comment="航班号")

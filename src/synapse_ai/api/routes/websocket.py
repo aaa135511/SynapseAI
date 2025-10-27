@@ -24,7 +24,8 @@ class ConnectionManager:
     async def broadcast(self, data: dict):
         """向所有连接的客户端广播消息。"""
         message = json.dumps(data, ensure_ascii=False)
-        print(f"Broadcasting message: {message}")
+        # --- 关键修改：移除了循环内的打印语句，以保持日志清洁 ---
+        # print(f"Broadcasting message: {message}")
         for connection in self.active_connections:
             await connection.send_text(message)
 

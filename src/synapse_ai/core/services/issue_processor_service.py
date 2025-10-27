@@ -7,82 +7,90 @@ from ...models.flight_issue import FlightIssue
 from .llm_service import get_summary_from_llm
 from ...api.routes.websocket import connection_manager
 from ...config.settings import get_settings
+from ...database.connection import AsyncSessionLocal
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
 
 
-async def process_new_issues(db: AsyncSession):
+# --- 任务一：AI 总结器 (日志无修改) ---
+async def summarize_new_issues_periodically():
     """
-    处理新的航班问题：获取、总结、更新和推送。
+    后台任务：只负责查找 status='new' 的问题，调用 AI，并更新状态为 'summarized'。
     """
-    logger.info("Checking for new flight issues to process...")
-
-    result = await db.execute(
-        select(FlightIssue).where(FlightIssue.status == 'new')
-    )
-    new_issues = result.scalars().all()
-
-    if not new_issues:
-        logger.info("No new issues found.")
-        return
-
-    logger.info(f"Found {len(new_issues)} new issues to process. Processing them serially...")
-
-    # --- **关键修改点** ---
-    # 使用一个常规的 for 循环，并对每个 issue 使用 await。
-    # 这将确保它们一个接一个地串行执行，而不是并发执行。
-    for issue in new_issues:
-        try:
-            # 1. 锁定当前任务
-            issue.status = 'summarizing'
-            db.add(issue)
-            await db.commit()
-
-            logger.info(f"Processing issue {issue.id} for flight {issue.callsign}...")
-
-            # 2. 调用 AI 服务 (等待它完成后再进行下一步)
-            summary = await get_summary_from_llm(issue.reason, issue.callsign)
-
-            # 3. 更新数据库记录
-            issue.summary = summary
-            issue.status = 'summarized'
-            db.add(issue)
-            await db.commit()
-            await db.refresh(issue)
-
-            logger.info(f"Successfully processed and summarized issue {issue.id}.")
-
-            # 4. 通过 WebSocket 推送给前端
-            push_data = {
-                "id": issue.id,
-                "callsign": issue.callsign,
-                "summary": issue.summary,
-                "reason": issue.reason,
-                "sobt": issue.sobt.isoformat() if issue.sobt else None,
-            }
-            await connection_manager.broadcast(push_data)
-
-        except Exception as e:
-            logger.error(f"Failed to process issue {issue.id}. Error: {e}", exc_info=True)
-            issue.status = 'failed'
-            db.add(issue)
-            await db.commit()
-            # 即使失败，也继续处理下一个 issue
-            continue
-
-
-async def run_issue_processor_periodically():
-    """
-    一个独立的、周期性运行的处理任务。
-    """
-    from ...database.connection import AsyncSessionLocal
-    logger.info("Issue processor background task started.")
+    logger.info("AI Summarizer background task started.")
     while True:
         try:
-            async with AsyncSessionLocal() as session:
-                await process_new_issues(session)
+            async with AsyncSessionLocal() as db:
+                stmt = select(FlightIssue).where(FlightIssue.status == 'new').limit(10)
+                result = await db.execute(stmt)
+                new_issues = result.scalars().all()
+
+                if new_issues:
+                    logger.info(f"[SUMMARIZER] Found {len(new_issues)} new issues to summarize.")
+                    for issue in new_issues:
+                        try:
+                            issue.status = 'summarizing'
+                            db.add(issue)
+                            await db.commit()
+
+                            summary = await get_summary_from_llm(issue.reason, issue.callsign)
+
+                            issue.summary = summary
+                            issue.status = 'summarized'
+                            db.add(issue)
+                            await db.commit()
+                            logger.info(f"[SUMMARIZER] Successfully summarized issue {issue.id}.")
+                        except Exception as e:
+                            logger.error(f"[SUMMARIZER] Failed to process new issue {issue.id}. Error: {e}",
+                                         exc_info=True)
+                            issue.status = 'failed'
+                            db.add(issue)
+                            await db.commit()
+                            continue
         except Exception as e:
-            logger.error(f"An unexpected error occurred in the issue processor loop: {e}", exc_info=True)
+            logger.error(f"[SUMMARIZER] An unexpected error occurred in the loop: {e}", exc_info=True)
 
         await asyncio.sleep(settings.PROCESSOR_INTERVAL_SECONDS)
+
+
+# --- 任务二：重推送器 (日志优化) ---
+async def rebroadcast_issues_periodically():
+    """
+    后台任务：作为兜底机制，定期查找已总结但未被前端确认展示的问题，并进行广播。
+    """
+    logger.info("Re-broadcaster background task started.")
+    while True:
+        try:
+            async with AsyncSessionLocal() as db:
+                stmt = select(FlightIssue).where(
+                    FlightIssue.status == 'summarized',
+                    FlightIssue.is_displayed.is_(False)
+                )
+                result = await db.execute(stmt)
+                issues_to_repush = result.scalars().all()
+
+                if issues_to_repush:
+                    # --- 关键日志优化点 ---
+                    # 提取所有待重推问题的 ID，使其在日志中一目了然
+                    issue_ids = [issue.id for issue in issues_to_repush]
+                    logger.info(
+                        f"[REBROADCASTER] Found {len(issue_ids)} unconfirmed issues to re-broadcast. IDs: {issue_ids}")
+
+                    for issue in issues_to_repush:
+                        push_data = {
+                            "id": issue.id,
+                            "callsign": issue.callsign,
+                            "summary": issue.summary,
+                            "reason": issue.reason,
+                            "sobt": issue.sobt.isoformat() if issue.sobt else None,
+                        }
+                        await connection_manager.broadcast(push_data)
+
+                    # --- 关键日志优化点：移除冗余的 "Finished" 日志 ---
+                    # logger.info(f"[REBROADCASTER] Finished re-broadcasting {len(issues_to_repush)} issues.")
+
+        except Exception as e:
+            logger.error(f"[REBROADCASTER] An unexpected error occurred in the loop: {e}", exc_info=True)
+
+        await asyncio.sleep(5)

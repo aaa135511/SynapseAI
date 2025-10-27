@@ -65,7 +65,7 @@ API_V1_PREFIX=/api/v1
 DB_HOST=10.230.146.110
 DB_PORT=3306
 DB_USER=root
-DB_PASSWORD=101-FvlOP.pAjiWr6jFTdHt_698bdUgBAli_
+DB_PASSWORD=
 DB_NAME=data_core
 
 # Security Configuration
